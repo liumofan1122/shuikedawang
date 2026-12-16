@@ -1,0 +1,239 @@
+// ==UserScript==
+// @name         学习通网课助手
+// @namespace    cx-helper
+// @version      1.4
+// @description  自定义倍速(突破2x) / 播完自动下一节 / 换页自动播放 / 失焦·最小化·鼠标移出不暂停
+// @match        *://*.chaoxing.com/*
+// @match        *://*.chaoxing.cn/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/* 关键：@run-at document-start + 每个 frame 各自执行。
+   整页跳转后脚本自动重新注入，所以「下一节」刷新页面也能自动播放。 */
+(() => {
+  'use strict';
+
+  /* ================= 配置 ================= */
+  const SPEED = 2.5;       // 倍速 1~16
+  const AUTO_NEXT = true;  // 播完自动下一节
+  const NO_PAUSE = true;   // 失焦/最小化/鼠标移出不暂停
+  const AUTO_PLAY = true;  // 新页面/新视频自动播放
+  /* ======================================== */
+
+  if (window.__CXF__) return;
+  window.__CXF__ = true;
+
+  const TAG = 'color:#fff;background:#0a84ff;border-radius:3px;padding:1px 5px';
+  const log = (...a) => console.log('%c[学习通助手]', TAG, ...a);
+
+  /* ---------- 原生能力快照（必须在覆盖之前拿） ---------- */
+  const nativeAdd = EventTarget.prototype.addEventListener;
+  const nativePause = HTMLMediaElement.prototype.pause;
+  const nativePlay = HTMLMediaElement.prototype.play;
+  const rateDesc = (() => { try { return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate'); } catch (e) { return null; } })();
+  const hiddenDesc = (() => { try { return Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); } catch (e) { return null; } })();
+  const nativeFocus = (() => { try { return document.hasFocus.bind(document); } catch (e) { return () => true; } })();
+
+  const realHidden = () => { try { return hiddenDesc && hiddenDesc.get ? !!hiddenDesc.get.call(document) : false; } catch (e) { return false; } };
+  const realFocus = () => { try { return !!nativeFocus(); } catch (e) { return true; } };
+
+  const S = {
+    speed: SPEED,
+    gesture: 0,        // 最近真实用户手势
+    pointerIn: true,   // 鼠标是否在页面内
+    allow: false,      // true = 不拦暂停
+    started: false
+  };
+
+  /* ---------- 手势 & 鼠标位置 ---------- */
+  try {
+    ['click', 'pointerdown', 'keydown', 'touchstart'].forEach(t =>
+      nativeAdd.call(document, t, () => { S.gesture = Date.now(); }, true));
+    ['mousemove', 'pointermove', 'mouseover', 'pointerover'].forEach(t =>
+      nativeAdd.call(document, t, () => { S.pointerIn = true; }, true));
+    const out = (e) => { try { if (!e.relatedTarget) S.pointerIn = false; } catch (x) { S.pointerIn = false; } };
+    ['mouseout', 'pointerout', 'mouseleave'].forEach(t => nativeAdd.call(document, t, out, true));
+    nativeAdd.call(window, 'mouseleave', () => { S.pointerIn = false; }, true);
+  } catch (e) {}
+
+  /* ---------- 伪造可见性 ---------- */
+  try {
+    const def = (k, v) => Object.defineProperty(document, k, { configurable: true, get: () => v });
+    def('hidden', false);
+    def('visibilityState', 'visible');
+    def('webkitHidden', false);
+    def('webkitVisibilityState', 'visible');
+  } catch (e) {}
+  try { document.hasFocus = () => true; } catch (e) {}
+  try { document.onvisibilitychange = null; window.onblur = null; window.onpagehide = null; } catch (e) {}
+
+  /* ---------- document-start 先手掐断可见性事件 ---------- */
+  if (NO_PAUSE) {
+    const kill = (e) => { try { e.stopImmediatePropagation(); } catch (x) {} };
+    ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(t => {
+      try { nativeAdd.call(window, t, kill, true); } catch (e) {}
+      try { nativeAdd.call(document, t, kill, true); } catch (e) {}
+    });
+  }
+
+  /* ---------- 过滤站点之后注册的"暂停型"监听 ---------- */
+  try {
+    EventTarget.prototype.addEventListener = function (type, fn, opt) {
+      if (NO_PAUSE && !S.allow && typeof type === 'string') {
+        const t = type.toLowerCase();
+        if ((this === document || this === window) &&
+            (t === 'visibilitychange' || t === 'webkitvisibilitychange' ||
+             t === 'pagehide' || t === 'freeze' || t === 'blur')) {
+          return;   // 静默丢弃
+        }
+      }
+      return nativeAdd.call(this, type, fn, opt);
+    };
+  } catch (e) {}
+
+  /* ---------- 倍速 ---------- */
+  function getRate(v) { try { return rateDesc && rateDesc.get ? rateDesc.get.call(v) : null; } catch (e) { return null; } }
+  function setRate(v, r) { try { if (rateDesc && rateDesc.set) rateDesc.set.call(v, r); } catch (e) {} }
+
+  /* ---------- pause 拦截 ---------- */
+  HTMLMediaElement.prototype.pause = function () {
+    const el = this;
+    if (!NO_PAUSE || S.allow || el.ended) return nativePause.apply(el, arguments);
+    const inside = S.pointerIn && !realHidden() && realFocus();
+    const recentGesture = (Date.now() - S.gesture) < 1500;
+    if (inside && recentGesture && el.__cxStarted) return nativePause.apply(el, arguments);   // 真·用户暂停
+    if (el.paused === false) { log('拦截暂停（' + (el.__cxStarted ? '失焦/最小化/鼠标移出' : '播放器初始化') + '）'); return; }
+    setTimeout(() => { try { if (el.paused && !el.ended) { const p = nativePlay.call(el); if (p && p.catch) p.catch(() => {}); } } catch (e) {} }, 50);
+  };
+
+  /* ---------- 接管 video ---------- */
+  function lock(v) {
+    if (!v || v.__cx) return;
+    v.__cx = true;
+    try { Object.defineProperty(v, 'playbackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    try { Object.defineProperty(v, 'defaultPlaybackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    setRate(v, S.speed);
+
+    v.addEventListener('playing', () => { v.__cxStarted = true; v.__cxUserPaused = false; v.__cxFail = 0; });
+    v.addEventListener('play', () => { v.__cxUserPaused = false; });
+    v.addEventListener('loadstart', () => { v.__cxStarted = false; v.__cxUserPaused = false; v.__cxFail = 0; });
+    v.addEventListener('loadedmetadata', () => setRate(v, S.speed));
+    v.addEventListener('timeupdate', () => { if (getRate(v) !== S.speed) setRate(v, S.speed); });
+    v.addEventListener('ended', () => { if (AUTO_NEXT) nextChapter(); });
+    log('接管视频 → ' + S.speed + 'x');
+  }
+
+  const PLAY_SEL = [
+    '.vjs-big-play-button', '.prism-big-play-button', '.xgplayer-start', '.bpx-player-ctrl-play',
+    '.play-btn', '.playbutton', '.play-button', '.vjs-play-control', '#videoPlay', '#playBtn', '.ans-play-btn'
+  ];
+  function clickPlayButton(v) {
+    let D = null;
+    try { D = v.ownerDocument; } catch (e) { return false; }
+    if (!D) return false;
+    for (const s of PLAY_SEL) {
+      let el = null;
+      try { el = D.querySelector(s); } catch (e) {}
+      if (el) { try { el.click(); } catch (e) {} log('点了播放按钮 ' + s); return true; }
+    }
+    const TEXTS = ['继续播放', '开始播放', '点击播放', '继续学习', '重新播放'];
+    try {
+      const cands = D.querySelectorAll('a,button,[class*=btn],[class*=play],[class*=mask]');
+      for (let i = 0; i < cands.length && i < 4000; i++) {
+        const el = cands[i];
+        const txt = (el.textContent || '').trim();
+        if (txt && txt.length <= 8 && TEXTS.indexOf(txt) >= 0) { try { el.click(); } catch (e) {} log('点了「' + txt + '」'); return true; }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  /* ---------- 自动播放（新页面没有用户激活，先静音起播再恢复声音） ---------- */
+  function tryPlay(v) {
+    if (v.__cxLast && Date.now() - v.__cxLast < 500) return;
+    v.__cxLast = Date.now();
+    if (!v.__cxStarted && !v.muted) { v.muted = true; v.__cxMuted = true; }
+    let p = null;
+    try { p = nativePlay.call(v); } catch (e) { fail(v); return; }
+    if (!p || !p.then) return;
+    p.then(() => {
+      v.__cxFail = 0;
+      if (v.__cxMuted) {
+        setTimeout(() => { try { if (!v.paused) { v.muted = false; v.__cxMuted = false; } } catch (e) {} }, 1000);
+      }
+    }).catch(() => { fail(v); });
+  }
+
+  function fail(v) {
+    v.__cxFail = (v.__cxFail || 0) + 1;
+    if (v.__cxFail === 2) clickPlayButton(v);
+    if (v.__cxFail === 8) { if (!clickPlayButton(v)) log('播放被浏览器策略拦住了：在页面里点一下就行'); }
+  }
+
+  /* ---------- 主循环 ---------- */
+  function tick() {
+    if (!document.querySelectorAll) return;
+    let vids = [];
+    try { vids = Array.from(document.querySelectorAll('video')); } catch (e) {}
+    for (const v of vids) {
+      lock(v);
+      if (getRate(v) !== S.speed) setRate(v, S.speed);
+      if (AUTO_PLAY && v.paused && !v.ended && !v.__cxUserPaused && v.readyState >= 1) tryPlay(v);
+    }
+  }
+
+  /* ---------- 下一节 ---------- */
+  const NEXT_SEL = [
+    '#prevNextFocusNext', '#nextChapter', '#next_chapter', '#nextFocus',
+    '.nextChapter', '.ans-next-btn', '.chapter-next', '.next-btn',
+    'a[onclick*="nextChapter"]', 'a[href*="nextChapter"]', 'a[title="下一节"]'
+  ];
+
+  function nextChapter() {
+    log('本节结束，找下一节…');
+    let n = 0;
+    const t = setInterval(() => {
+      n++;
+      if (goNext() || n >= 15) clearInterval(t);
+    }, 1200);
+  }
+
+  function goNext() {
+    let topD = document;
+    try { topD = window.top.document || document; } catch (e) { topD = document; }
+    const docs = [topD, document];
+    for (const d of docs) {
+      if (!d) continue;
+      for (const sel of NEXT_SEL) {
+        let el = null;
+        try { el = d.querySelector(sel); } catch (e) {}
+        if (el) { try { el.click(); } catch (e) {} log('点击下一节：' + sel); return true; }
+      }
+    }
+    /* 目录兜底：当前激活项的下一项 */
+    for (const d of docs) {
+      if (!d) continue;
+      let cur = null;
+      try {
+        cur = d.querySelector('.posCatalog_select.active, .posCatalog_select.posCatalog_select-active, .catalog_active');
+      } catch (e) {}
+      if (!cur) continue;
+      let node = cur;
+      while (node && (node = node.nextElementSibling)) {
+        const a = node.matches && node.matches('a,[onclick]') ? node : (node.querySelector && node.querySelector('a,[onclick]'));
+        if (a) { try { a.click(); } catch (e) {} log('目录中点击下一节'); return true; }
+      }
+    }
+    return false;
+  }
+
+  /* ---------- 启动 ---------- */
+  log('已注入 @ ' + location.host + ' → 倍速 ' + SPEED + 'x');
+  setInterval(tick, 500);
+  try { nativeAdd.call(document, 'DOMContentLoaded', tick, true); } catch (e) {}
+  try {
+    new MutationObserver(() => { clearTimeout(window.__cxT); window.__cxT = setTimeout(tick, 200); })
+      .observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+})();
