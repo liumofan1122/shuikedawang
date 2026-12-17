@@ -1,0 +1,297 @@
+// ==UserScript==
+// @name         学习通网课助手
+// @namespace    cx-helper
+// @version      1.6
+// @description  二倍速 / 鼠标离开视频或浏览器都不暂停 / 播完自动下一节并自动续播
+// @match        *://*.chaoxing.com/*
+// @match        *://*.chaoxing.cn/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/* 三种用法都行：
+   1) Tampermonkey 装成用户脚本（推荐，跳章刷新也不失效）
+   2) 整段粘到 F12 控制台回车
+   3) 播放器在 iframe 里也能管到 —— 脚本会自动遍历所有同源 iframe 各自打补丁
+   开头的 ==UserScript== 在控制台里只是注释。 */
+(() => {
+  'use strict';
+
+  /* ==================== 配置 ==================== */
+  const SPEED         = 2;      // 默认二倍速
+  const HARD_NO_PAUSE = true;   // 视频没播完，任何暂停都吞掉（鼠标离开视频/离开浏览器/最小化都算）
+  const AUTO_PLAY     = true;   // 出现视频就自动播
+  const AUTO_NEXT     = true;   // 播完自动下一节
+  /* ============================================== */
+
+  if (window.__CX) {                       // 重复粘贴：只更新参数
+    try { window.__CX.speed = SPEED; window.__CX.scan(); } catch (e) {}
+    return;
+  }
+
+  const TAG = 'color:#fff;background:#0a84ff;border-radius:3px;padding:1px 5px';
+  const log = (...a) => console.log('%c[学习通助手]', TAG, ...a);
+
+  const S = { speed: SPEED, allow: false, patched: new Set(), rateDesc: new Map(), frames: 0, videos: 0 };
+  window.__CX = S;                          // 控制台：__CX.speed = 3 / __CX.allow = true / __CX.diag()
+
+  /* ================= 1. 逐 realm 打补丁 ================= */
+  function patchRealm(win) {
+    let D = null;
+    try { D = win.document; } catch (e) { return; }
+    if (!D || S.patched.has(D)) return;     // 以 document 为键，iframe 换页后会重新打
+    S.patched.add(D);
+
+    let nativeAdd, nativePause, hiddenDesc;
+    try { nativeAdd = win.EventTarget.prototype.addEventListener; } catch (e) { return; }
+    try { nativePause = win.HTMLMediaElement.prototype.pause; } catch (e) {}
+    try { hiddenDesc = Object.getOwnPropertyDescriptor(win.Document.prototype, 'hidden'); } catch (e) {}
+
+    /* 1.1 伪造可见性：切标签、最小化都读成"可见" */
+    try {
+      const def = (k, v) => Object.defineProperty(D, k, { configurable: true, get: () => v });
+      def('hidden', false);
+      def('visibilityState', 'visible');
+      def('webkitHidden', false);
+      def('webkitVisibilityState', 'visible');
+    } catch (e) {}
+    try { D.hasFocus = () => true; } catch (e) {}
+    try { D.onvisibilitychange = null; win.onblur = null; win.onpagehide = null; } catch (e) {}
+
+    /* 1.2 先手掐断可见性事件（站点在脚本之前注册的也收不到） */
+    if (HARD_NO_PAUSE) {
+      const kill = (e) => { try { e.stopImmediatePropagation(); } catch (x) {} };
+      ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(t => {
+        try { nativeAdd.call(win, t, kill, true); } catch (e) {}
+        try { nativeAdd.call(D, t, kill, true); } catch (e) {}
+      });
+    }
+
+    /* 1.3 过滤之后注册的"暂停型"监听 */
+    try {
+      const ET = win.EventTarget.prototype;
+      if (!ET.__cxWrapped) {
+        ET.__cxWrapped = true;
+        ET.addEventListener = function (type, fn, opt) {
+          if (HARD_NO_PAUSE && !S.allow && typeof type === 'string') {
+            const t = type.toLowerCase();
+            if ((this === D || this === win) &&
+                (t === 'visibilitychange' || t === 'webkitvisibilitychange' ||
+                 t === 'pagehide' || t === 'freeze' || t === 'blur')) {
+              return;
+            }
+          }
+          return nativeAdd.call(this, type, fn, opt);
+        };
+      }
+    } catch (e) {}
+
+    /* 1.4 硬性禁停：视频没结束，pause() 一律不执行 */
+    try {
+      const MP = win.HTMLMediaElement.prototype;
+      if (!MP.__cxPausePatched && nativePause) {
+        MP.__cxPausePatched = true;
+        MP.pause = function () {
+          const el = this;
+          if (HARD_NO_PAUSE && !S.allow && !el.ended && el.paused === false) {
+            log('吞掉一次暂停');
+            return;
+          }
+          return nativePause.apply(el, arguments);
+        };
+      }
+    } catch (e) {}
+  }
+
+  /* ================= 2. 同源 iframe 遍历 ================= */
+  function collectFrames() {
+    const out = [window];
+    const walk = (w, depth) => {
+      if (depth > 6) return;
+      let frames = [];
+      try { frames = Array.from(w.document.querySelectorAll('iframe,frame')); } catch (e) {}
+      for (const f of frames) {
+        let w2 = null, d2 = null;
+        try { w2 = f.contentWindow; d2 = f.contentDocument; } catch (e) { continue; }
+        if (!d2 || !w2) continue;            // 跨域 frame 取不到，跳过
+        out.push(w2);
+        walk(w2, depth + 1);
+      }
+    };
+    walk(window, 0);
+    return out;
+  }
+
+  /* ================= 3. 倍速 ================= */
+  function rateDescOf(v) {
+    let w = null;
+    try { w = v.ownerDocument.defaultView; } catch (e) {}
+    if (!w) w = window;
+    if (S.rateDesc.has(w)) return S.rateDesc.get(w);
+    let d = null;
+    try { d = Object.getOwnPropertyDescriptor(w.HTMLMediaElement.prototype, 'playbackRate'); } catch (e) {}
+    S.rateDesc.set(w, d);
+    return d;
+  }
+  function getRate(v) { const d = rateDescOf(v); try { return d && d.get ? d.get.call(v) : null; } catch (e) { return null; } }
+  function setRate(v, r) { const d = rateDescOf(v); try { if (d && d.set) d.set.call(v, r); } catch (e) {} }
+
+  /* ================= 4. 自动播放 ================= */
+  function tryPlay(v) {
+    if (v.__cxLast && Date.now() - v.__cxLast < 400) return;
+    v.__cxLast = Date.now();
+    if (!v.__cxStarted && !v.muted) { v.muted = true; v.__cxMuted = true; }   // 静音起播绕过自动播放策略
+    let p = null;
+    try { p = v.play(); } catch (e) { fail(v); return; }
+    if (!p || !p.then) return;
+    p.then(() => {
+      v.__cxFail = 0;
+      if (v.__cxMuted) setTimeout(() => { try { if (!v.paused) v.muted = false; v.__cxMuted = false; } catch (e) {} }, 900);
+    }).catch(() => { fail(v); });
+  }
+
+  const PLAY_SEL = [
+    '.vjs-big-play-button', '.prism-big-play-button', '.xgplayer-start', '.bpx-player-ctrl-play',
+    '.play-btn', '.playbutton', '.play-button', '.vjs-play-control', '#videoPlay', '#playBtn', '.ans-play-btn'
+  ];
+  function clickPlayButton(v) {
+    let D = null;
+    try { D = v.ownerDocument; } catch (e) { return false; }
+    for (const s of PLAY_SEL) {
+      let el = null;
+      try { el = D.querySelector(s); } catch (e) {}
+      if (el) { try { el.click(); } catch (e) {} log('点了播放按钮 ' + s); return true; }
+    }
+    const TEXTS = ['继续播放', '开始播放', '点击播放', '继续学习', '重新播放'];
+    try {
+      const cands = D.querySelectorAll('a,button,[class*=btn],[class*=play],[class*=mask]');
+      for (let i = 0; i < cands.length && i < 4000; i++) {
+        const el = cands[i];
+        const txt = (el.textContent || '').trim();
+        if (txt && txt.length <= 8 && TEXTS.indexOf(txt) >= 0) { try { el.click(); } catch (e) {} log('点了「' + txt + '」'); return true; }
+      }
+    } catch (e) {}
+    return false;
+  }
+  function fail(v) {
+    v.__cxFail = (v.__cxFail || 0) + 1;
+    if (v.__cxFail === 2) clickPlayButton(v);
+    if (v.__cxFail === 8) { if (!clickPlayButton(v)) log('自动播放被浏览器策略拦住：在页面任意处点一下即可'); }
+  }
+
+  /* ================= 5. 接管 video ================= */
+  function lock(v) {
+    if (!v || v.__cx) return;
+    v.__cx = true;
+
+    try { Object.defineProperty(v, 'playbackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    try { Object.defineProperty(v, 'defaultPlaybackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    setRate(v, S.speed);
+
+    try { v.autoplay = true; v.setAttribute('autoplay', ''); } catch (e) {}
+    try { v.playsInline = true; v.setAttribute('playsinline', ''); } catch (e) {}
+
+    v.addEventListener('playing', () => { v.__cxStarted = true; v.__cxFail = 0; });
+    v.addEventListener('loadstart', () => { v.__cxStarted = false; v.__cxFail = 0; });
+    v.addEventListener('loadedmetadata', () => setRate(v, S.speed));
+    v.addEventListener('timeupdate', () => { if (getRate(v) !== S.speed) setRate(v, S.speed); });
+
+    /* 兜底：暂停从别的路径漏进来（换元素、直接改状态）→ 立刻拉回 */
+    v.addEventListener('pause', () => {
+      if (!HARD_NO_PAUSE || S.allow || v.ended) return;
+      setTimeout(() => {
+        try { if (v.paused && !v.ended) { log('暂停漏网，立即恢复'); v.__cxLast = 0; tryPlay(v); } } catch (e) {}
+      }, 120);
+    });
+
+    v.addEventListener('ended', () => { if (AUTO_NEXT) nextChapter(); });
+    log('接管视频 → ' + S.speed + 'x');
+  }
+
+  /* ================= 6. 巡检 ================= */
+  function scan() {
+    const wins = collectFrames();
+    S.frames = wins.length;
+    for (const w of wins) { try { patchRealm(w); } catch (e) {} }
+
+    const vids = [];
+    for (const w of wins) {
+      try { w.document.querySelectorAll('video').forEach(v => vids.push(v)); } catch (e) {}
+    }
+    S.videos = vids.length;
+    for (const v of vids) {
+      try {
+        lock(v);
+        if (getRate(v) !== S.speed) setRate(v, S.speed);
+        if (AUTO_PLAY && !v.ended && v.paused && v.readyState >= 1) tryPlay(v);
+      } catch (e) {}
+    }
+    return vids;
+  }
+  S.scan = scan;
+
+  /* ================= 7. 下一节 ================= */
+  const NEXT_SEL = [
+    '#prevNextFocusNext', '#nextChapter', '#next_chapter', '#nextFocus',
+    '.nextChapter', '.ans-next-btn', '.chapter-next', '.next-btn',
+    'a[onclick*="nextChapter"]', 'a[href*="nextChapter"]', 'a[title="下一节"]'
+  ];
+
+  function nextChapter() {
+    log('本节结束，找下一节…');
+    let n = 0;
+    const timer = setInterval(() => {
+      n++;
+      if (goNext() || n >= 15) clearInterval(timer);
+    }, 1200);
+  }
+
+  function goNext() {
+    const docs = [document];
+    for (const w of collectFrames()) { try { docs.push(w.document); } catch (e) {} }
+    for (const d of docs) {
+      for (const sel of NEXT_SEL) {
+        let el = null;
+        try { el = d.querySelector(sel); } catch (e) {}
+        if (el) { try { el.click(); } catch (e) {} log('点击下一节：' + sel); return true; }
+      }
+    }
+    for (const d of docs) {
+      let cur = null;
+      try { cur = d.querySelector('.posCatalog_select.active, .posCatalog_select.posCatalog_select-active, .catalog_active'); } catch (e) {}
+      if (!cur) continue;
+      let node = cur;
+      while (node && (node = node.nextElementSibling)) {
+        const a = node.matches && node.matches('a,[onclick]') ? node : (node.querySelector && node.querySelector('a,[onclick]'));
+        if (a) { try { a.click(); } catch (e) {} log('目录中点击下一节'); return true; }
+      }
+    }
+    return false;
+  }
+
+  /* ================= 8. 自检 ================= */
+  S.diag = () => {
+    const rows = collectFrames().map(w => {
+      try {
+        return { frame: (w.location.href || '').slice(0, 100), videos: w.document.querySelectorAll('video').length };
+      } catch (e) { return { frame: '(跨域取不到)', videos: -1 }; }
+    });
+    console.table(rows);
+    return rows;
+  };
+
+  /* ================= 9. 启动 ================= */
+  patchRealm(window);
+  const vids0 = scan();
+  log('启动 → ' + S.speed + 'x / 硬性禁停 / 自动续播 ｜ 同源 frame ' + S.frames + ' 个，video ' + S.videos + ' 个');
+  if (S.videos === 0) log('还没看到 video。若视频明明在播，敲 __CX.diag() 看是哪个 frame —— 显示"跨域取不到"就是播放器在别的域名下');
+
+  setInterval(scan, 300);
+  try { window.addEventListener('hashchange', scan); window.addEventListener('popstate', scan); } catch (e) {}
+  try {
+    new MutationObserver(() => { clearTimeout(window.__cxT); window.__cxT = setTimeout(scan, 200); })
+      .observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+  tick0();
+  function tick0() { if (vids0.length === 0) setTimeout(scan, 1200); }
+})();
