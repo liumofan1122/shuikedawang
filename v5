@@ -1,0 +1,244 @@
+// ==UserScript==
+// @name         学习通网课助手
+// @namespace    cx-helper
+// @version      1.5
+// @description  二倍速 / 鼠标离开视频或浏览器都不暂停 / 播完自动下一节并自动续播
+// @match        *://*.chaoxing.com/*
+// @match        *://*.chaoxing.cn/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/* 两种用法：
+   1) 推荐：装 Tampermonkey，本文件整段粘进去，Ctrl+S。之后所有页面自动生效，跳章刷新也不会失效。
+   2) 临时：整段粘到 F12 控制台回车（开头的 ==UserScript== 是注释，不影响执行）。 */
+(() => {
+  'use strict';
+
+  /* ==================== 配置 ==================== */
+  const SPEED        = 2;      // 默认二倍速；想 2.5 / 3 直接改这里
+  const HARD_NO_PAUSE = true;  // 硬性禁停：视频没播完，任何暂停都吞掉
+  const AUTO_PLAY     = true;  // 出现视频就自动播（新页面/下一节都管）
+  const AUTO_NEXT     = true;  // 播完自动点下一节
+  /* ============================================== */
+
+  if (window.__CXF__) {                       // 同一页面重复粘贴只更新参数
+    try { window.__CX.speed = SPEED; window.__CX.tick(); } catch (e) {}
+    return;
+  }
+  window.__CXF__ = true;
+
+  const TAG = 'color:#fff;background:#0a84ff;border-radius:3px;padding:1px 5px';
+  const log = (...a) => console.log('%c[学习通助手]', TAG, ...a);
+
+  /* ---------- 原生能力快照（必须在覆盖之前拿） ---------- */
+  const nativeAdd   = EventTarget.prototype.addEventListener;
+  const nativePause = HTMLMediaElement.prototype.pause;
+  const nativePlay  = HTMLMediaElement.prototype.play;
+  const rateDesc    = (() => { try { return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate'); } catch (e) { return null; } })();
+  const hiddenDesc  = (() => { try { return Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); } catch (e) { return null; } })();
+
+  const realHidden = () => { try { return hiddenDesc && hiddenDesc.get ? !!hiddenDesc.get.call(document) : false; } catch (e) { return false; } };
+
+  const S = { speed: SPEED, allow: false, pointerIn: true, gesture: 0, tick: null };
+  window.__CX = S;                            // 控制台可改：__CX.speed = 3 / __CX.allow = true
+
+  /* ---------- 手势 + 鼠标位置（只做诊断，不参与放行判断） ---------- */
+  try {
+    ['click', 'pointerdown', 'keydown', 'touchstart'].forEach(t =>
+      nativeAdd.call(document, t, () => { S.gesture = Date.now(); }, true));
+    ['mousemove', 'pointermove', 'mouseover', 'pointerover'].forEach(t =>
+      nativeAdd.call(document, t, () => { S.pointerIn = true; }, true));
+    const out = (e) => { try { if (!e.relatedTarget) S.pointerIn = false; } catch (x) { S.pointerIn = false; } };
+    ['mouseout', 'pointerout', 'mouseleave'].forEach(t => nativeAdd.call(document, t, out, true));
+    nativeAdd.call(window, 'mouseleave', () => { S.pointerIn = false; }, true);
+  } catch (e) {}
+
+  /* ---------- 伪造可见性：切标签、最小化都读成"可见" ---------- */
+  try {
+    const def = (k, v) => Object.defineProperty(document, k, { configurable: true, get: () => v });
+    def('hidden', false);
+    def('visibilityState', 'visible');
+    def('webkitHidden', false);
+    def('webkitVisibilityState', 'visible');
+  } catch (e) {}
+  try { document.hasFocus = () => true; } catch (e) {}
+  try { document.onvisibilitychange = null; window.onblur = null; window.onpagehide = null; } catch (e) {}
+
+  /* ---------- 先手掐断可见性事件 ---------- */
+  if (HARD_NO_PAUSE) {
+    const kill = (e) => { try { e.stopImmediatePropagation(); } catch (x) {} };
+    ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(t => {
+      try { nativeAdd.call(window, t, kill, true); } catch (e) {}
+      try { nativeAdd.call(document, t, kill, true); } catch (e) {}
+    });
+  }
+
+  /* ---------- 过滤站点之后注册的"暂停型"监听 ---------- */
+  try {
+    EventTarget.prototype.addEventListener = function (type, fn, opt) {
+      if (HARD_NO_PAUSE && !S.allow && typeof type === 'string') {
+        const t = type.toLowerCase();
+        if ((this === document || this === window) &&
+            (t === 'visibilitychange' || t === 'webkitvisibilitychange' ||
+             t === 'pagehide' || t === 'freeze' || t === 'blur')) {
+          return;
+        }
+      }
+      return nativeAdd.call(this, type, fn, opt);
+    };
+  } catch (e) {}
+
+  /* ---------- 倍速 ---------- */
+  function getRate(v) { try { return rateDesc && rateDesc.get ? rateDesc.get.call(v) : null; } catch (e) { return null; } }
+  function setRate(v, r) { try { if (rateDesc && rateDesc.set) rateDesc.set.call(v, r); } catch (e) {} }
+
+  /* ---------- 硬性禁停：视频没结束，pause() 一律不执行 ---------- */
+  HTMLMediaElement.prototype.pause = function () {
+    const el = this;
+    if (HARD_NO_PAUSE && !S.allow && !el.ended) {
+      if (el.paused === false) { log('吞掉一次暂停'); return; }
+    }
+    return nativePause.apply(el, arguments);
+  };
+
+  /* ---------- 自动播放：静音起播绕过浏览器策略，播起来再开声音 ---------- */
+  function tryPlay(v) {
+    if (v.__cxLast && Date.now() - v.__cxLast < 400) return;
+    v.__cxLast = Date.now();
+    if (!v.__cxStarted && !v.muted) { v.muted = true; v.__cxMuted = true; }
+    let p = null;
+    try { p = nativePlay.call(v); } catch (e) { fail(v); return; }
+    if (!p || !p.then) return;
+    p.then(() => {
+      v.__cxFail = 0;
+      if (v.__cxMuted) setTimeout(() => { try { if (!v.paused) v.muted = false; v.__cxMuted = false; } catch (e) {} }, 900);
+    }).catch(() => { fail(v); });
+  }
+
+  const PLAY_SEL = [
+    '.vjs-big-play-button', '.prism-big-play-button', '.xgplayer-start', '.bpx-player-ctrl-play',
+    '.play-btn', '.playbutton', '.play-button', '.vjs-play-control', '#videoPlay', '#playBtn', '.ans-play-btn'
+  ];
+  function clickPlayButton(v) {
+    let D = null;
+    try { D = v.ownerDocument; } catch (e) { return false; }
+    if (!D) return false;
+    for (const s of PLAY_SEL) {
+      let el = null;
+      try { el = D.querySelector(s); } catch (e) {}
+      if (el) { try { el.click(); } catch (e) {} log('点了播放按钮 ' + s); return true; }
+    }
+    const TEXTS = ['继续播放', '开始播放', '点击播放', '继续学习', '重新播放'];
+    try {
+      const cands = D.querySelectorAll('a,button,[class*=btn],[class*=play],[class*=mask]');
+      for (let i = 0; i < cands.length && i < 4000; i++) {
+        const el = cands[i];
+        const txt = (el.textContent || '').trim();
+        if (txt && txt.length <= 8 && TEXTS.indexOf(txt) >= 0) { try { el.click(); } catch (e) {} log('点了「' + txt + '」'); return true; }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function fail(v) {
+    v.__cxFail = (v.__cxFail || 0) + 1;
+    if (v.__cxFail === 2) clickPlayButton(v);
+    if (v.__cxFail === 8) { if (!clickPlayButton(v)) log('被浏览器自动播放策略拦住了：在页面任意处点一下即可'); }
+  }
+
+  /* ---------- 接管 video ---------- */
+  function lock(v) {
+    if (!v || v.__cx) return;
+    v.__cx = true;
+
+    /* 站点写 playbackRate 一律吞掉，读到的永远是我们的值 */
+    try { Object.defineProperty(v, 'playbackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    try { Object.defineProperty(v, 'defaultPlaybackRate', { configurable: true, get: () => S.speed, set: () => {} }); } catch (e) {}
+    setRate(v, S.speed);
+
+    /* 让播放器自己也想播 */
+    try { v.autoplay = true; v.setAttribute('autoplay', ''); } catch (e) {}
+    try { v.playsInline = true; v.setAttribute('playsinline', ''); } catch (e) {}
+
+    v.addEventListener('playing', () => { v.__cxStarted = true; v.__cxFail = 0; });
+    v.addEventListener('loadstart', () => { v.__cxStarted = false; v.__cxFail = 0; });
+    v.addEventListener('loadedmetadata', () => setRate(v, S.speed));
+    v.addEventListener('timeupdate', () => { if (getRate(v) !== S.speed) setRate(v, S.speed); });
+
+    /* 兜底：暂停从别的路径漏进来（播放器换元素、直接改状态）也立刻拉回 */
+    v.addEventListener('pause', () => {
+      if (!HARD_NO_PAUSE || S.allow || v.ended) return;
+      setTimeout(() => {
+        try { if (v.paused && !v.ended) { log('暂停漏网，立即恢复'); tryPlay(v); } } catch (e) {}
+      }, 120);
+    });
+
+    v.addEventListener('ended', () => { if (AUTO_NEXT) nextChapter(); });
+    log('接管视频 → ' + S.speed + 'x');
+  }
+
+  /* ---------- 主循环：400ms 常驻 ---------- */
+  function tick() {
+    let vids = [];
+    try { vids = Array.from(document.querySelectorAll('video')); } catch (e) {}
+    for (const v of vids) {
+      lock(v);
+      if (getRate(v) !== S.speed) setRate(v, S.speed);
+      if (AUTO_PLAY && !v.ended && v.paused && v.readyState >= 1) tryPlay(v);
+    }
+  }
+  S.tick = tick;
+
+  /* ---------- 下一节 ---------- */
+  const NEXT_SEL = [
+    '#prevNextFocusNext', '#nextChapter', '#next_chapter', '#nextFocus',
+    '.nextChapter', '.ans-next-btn', '.chapter-next', '.next-btn',
+    'a[onclick*="nextChapter"]', 'a[href*="nextChapter"]', 'a[title="下一节"]'
+  ];
+
+  function nextChapter() {
+    log('本节结束，找下一节…');
+    let n = 0;
+    const timer = setInterval(() => {
+      n++;
+      if (goNext() || n >= 15) clearInterval(timer);
+    }, 1200);
+  }
+
+  function goNext() {
+    let topD = document;
+    try { topD = window.top.document || document; } catch (e) { topD = document; }
+    const docs = [topD, document];
+    for (const d of docs) {
+      if (!d) continue;
+      for (const sel of NEXT_SEL) {
+        let el = null;
+        try { el = d.querySelector(sel); } catch (e) {}
+        if (el) { try { el.click(); } catch (e) {} log('点击下一节：' + sel); return true; }
+      }
+    }
+    for (const d of docs) {
+      if (!d) continue;
+      let cur = null;
+      try { cur = d.querySelector('.posCatalog_select.active, .posCatalog_select.posCatalog_select-active, .catalog_active'); } catch (e) {}
+      if (!cur) continue;
+      let node = cur;
+      while (node && (node = node.nextElementSibling)) {
+        const a = node.matches && node.matches('a,[onclick]') ? node : (node.querySelector && node.querySelector('a,[onclick]'));
+        if (a) { try { a.click(); } catch (e) {} log('目录中点击下一节'); return true; }
+      }
+    }
+    return false;
+  }
+
+  /* ---------- 启动 ---------- */
+  log('已注入 @ ' + location.host + ' → ' + S.speed + 'x / 硬性禁停 / 自动续播');
+  setInterval(tick, 400);
+  try { nativeAdd.call(document, 'DOMContentLoaded', tick, true); } catch (e) {}
+  try {
+    new MutationObserver(() => { clearTimeout(window.__cxT); window.__cxT = setTimeout(tick, 200); })
+      .observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+  tick();
+})();
