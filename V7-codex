@@ -131,13 +131,44 @@
     if (!v || seen.has(v)) return;
     seen.add(v);
     watch(v.ownerDocument);
-    const playing = () => {
+    // 每段视频只设置一次。用户之后调速、暂停或继续播放时保留手动选择。
+    let speedChosen = false, lookingForMenu = false;
+    const showSpeed = () => {
+      if (active === v && !v.paused && !v.ended) status('正在连播 · ' + v.playbackRate + '×');
+    };
+    const player = v.closest('.video-js') || v.parentElement;
+    if (player) {
+      for (const name of ['click', 'keydown']) on(player, name, e => {
+        if (e.isTrusted && e.target.closest?.('.vjs-playback-rate')) speedChosen = true;
+      });
+    }
+    function chooseSpeed(retries = 10) {
+      lookingForMenu = false;
+      if (speedChosen || active !== v || v.paused || v.ended || !list().some(x => x.v === v)) return;
+      if (v.playbackRate === 2) { speedChosen = true; return; }
+      // 只选播放器自带的 2x 档。菜单可能晚于视频加载，短暂等待后再检查。
+      const menu = player?.querySelector('.vjs-playback-rate.vjs-control');
+      const option = [...(menu?.querySelectorAll('li, [role="menuitemradio"]') || [])]
+        .find(el => /^2(?:\.0+)?\s*[x×倍](?:$|[\s,，])/i.test(el.textContent.trim()));
+      if (menu && option && !menu.matches('.vjs-hidden, .vjs-disabled, [aria-disabled="true"]') &&
+          !option.matches('[disabled], [aria-disabled="true"]') && !blocked(v)) {
+        speedChosen = true;
+        option.click();
+        showSpeed();
+      } else if (retries > 0) {
+        lookingForMenu = true;
+        later(() => chooseSpeed(retries - 1), 500);
+      } else speedChosen = true;
+    }
+    on(v, 'ratechange', showSpeed);
+    const playing = event => {
       const i = list().findIndex(x => x.v === v);
       if (i < 0 || v.ended || v.paused) return;
       index = i;
       active = v;
       starting = null;
-      status('正在连播');
+      showSpeed();
+      if (event?.type !== 'play' && !lookingForMenu && !speedChosen) chooseSpeed();
     };
     if (!v.paused) playing();
     on(v, 'play', playing);
