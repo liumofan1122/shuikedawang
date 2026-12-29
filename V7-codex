@@ -14,9 +14,11 @@
   const title = () => document.querySelector('#mainid .prev_title')?.innerText.trim() || '';
   const card = () => document.querySelector('#iframe')?.contentDocument;
   const now = () => Date.now();
-  let left = 0, input = 0, active = null, pending = null, attempt = 0;
+  let left = 0, input = 0, active = null, attempt = 0;
+  // 正文或播放器换新后重新选择视频。已经开始过的播放器不因轮询而重复播放。
+  let current = null, index = 0, starting = null, previous = [];
   const waitForVideo = 5000; // 正文加载完成后再等 5 秒，给播放器预留加载时间。
-  const advanced = new WeakSet(); // 每份正文最多自动点击一次，避免按钮失效时连点。
+  let advanced = null; // 同一节只点一次“下一节”，等新正文或新播放器出现。
   const videoFrames = 'iframe.ans-insertvideo-online, iframe[src*="/ananas/modules/video/"]';
   let empty = null;
 
@@ -37,28 +39,30 @@
 
   // 只查正文里的视频框，按网页顺序保留尚未加载的空位，避免跳过第二段。
   function list() {
-    return [...(card()?.querySelectorAll(videoFrames) || [])]
-      .filter(visible).map(f => ({f, v:f.contentDocument?.querySelector('video')}));
+    return [...(card()?.querySelectorAll(videoFrames + ', video') || [])]
+      .filter(visible).map(f => ({f, v:f.tagName === 'VIDEO' ? f : f.contentDocument?.querySelector('video')}));
   }
   // 视频播完和整节没有视频时共用此入口。只点击课程导航，不提交任何题目。
   function nextChapter(old) {
-    if (!old || old !== card() || advanced.has(old)) return;
+    if (!old || old !== card() || advanced === old) return;
     const next = document.querySelector('#prevNextFocusNext');
-    advanced.add(old);
+    advanced = old;
     empty = null;
-    pending = null;
+    starting = null;
     active = null;
     if (!visible(next) || next.matches('.disabled,[disabled],[aria-disabled="true"]') ||
         next.innerText.trim() !== '下一节') return status('没有可用的下一节');
-    pending = {old, index:0, deadline:now()+30000};
     status('等待下一节');
     next.click();
+    later(() => {
+      if (card() === old && advanced === old && !active) status('页面没有切换，请检查是否锁定');
+    }, 30000);
   }
 
   // 初次粘贴、手动换节、自动换节后都检查。空白过渡页和正在加载的视频不能跳过。
   function checkEmpty(d) {
     const name = title();
-    if (!d || !name || advanced.has(d) || d.readyState !== 'complete' ||
+    if (!d || !name || advanced === d || d.readyState !== 'complete' ||
         !d.querySelector('#pageDiv, #cardFocus') ||
         d.querySelector(videoFrames + ', video, .videoContainer, .ans-job-video, .ans-insertvideo') ||
         [document,d].some(doc => [...doc.querySelectorAll(
@@ -74,26 +78,39 @@
     status('本节未发现视频，' + Math.ceil(remaining/1000) + ' 秒后跳到下一节');
   }
   function blocked(v) {
-    return /章节测试|章节测验|随堂测验|考试|课后作业/.test(title()) ||
-      [document, card(), v.ownerDocument].some(d => [...(d?.querySelectorAll(
-        'dialog[open], [role="dialog"], [aria-modal="true"], .layui-layer-dialog, .vjs-modal-dialog, .ans-videoquiz, .vjs-quiz, .ans-attach-ct iframe[src*="/modules/work/"]'
+    return [document, card(), v.ownerDocument].some(d => [...(d?.querySelectorAll(
+        'dialog[open], [role="dialog"], [aria-modal="true"], .layui-layer-dialog, .vjs-modal-dialog, .ans-videoquiz, .vjs-quiz'
       ) || [])].some(visible));
   }
   function play(v) {
     if (!v.paused || v.ended) return;
     if (blocked(v)) return status('有互动或提示，请手动处理');
-    v.play().catch(() => { if (!ctl.signal.aborted && v.paused) status('请手动点播放'); });
+    v.play().catch(err => {
+      if (ctl.signal.aborted || !v.paused || !list().some(x => x.v === v)) return;
+      if (err.name === 'NotAllowedError') {
+        if (starting?.v === v) starting.tries = 3;
+        status('浏览器限制自动播放，请点一次播放');
+      }
+    });
   }
   function start(item) {
     const {f,v} = item;
-    if (blocked(v)) return status('有互动或提示，请手动处理');
-    f.scrollIntoView({block:'center', behavior:'instant'});
-    if (!v.paused) return;
-    // 初次播放优先走播放器自己的大播放按钮。
-    const b = v.ownerDocument.querySelector('.vjs-big-play-button');
-    if (visible(b)) b.click();
+    if (!v.paused || v.ended) return;
+    if (blocked(v)) return status('等待互动或提示关闭');
+    if (starting?.v !== v) starting = {v, tries:0, retryAt:0};
+    if (starting.tries >= 3 || now() < starting.retryAt) return;
+    const job = starting;
+    job.tries++;
+    job.retryAt = now() + 2500;
+    status('正在启动第 ' + (index+1) + ' 段视频');
+    if (job.tries === 1) f.scrollIntoView({block:'center', behavior:'instant'});
+    // 先点对应播放器的播放按钮。如果按钮没有响应，再调用该视频的播放方法。
+    const b = f === v ? null : v.ownerDocument.querySelector('.vjs-big-play-button');
+    if (job.tries === 1 && visible(b) && !b.disabled) b.click();
     else play(v);
-    later(() => { if (v.paused && !v.ended && list().some(x => x.v === v)) status('请手动点播放'); }, 2500);
+    if (job.tries === 3) later(() => {
+      if (starting === job && v.paused && !v.ended && list().some(x => x.v === v)) status('播放未启动，请检查播放器');
+    }, 2500);
   }
 
   // 记录离开窗口或播放器的时间，不拦截网页事件。点击和按键优先视为手动操作。
@@ -115,11 +132,15 @@
     seen.add(v);
     watch(v.ownerDocument);
     const playing = () => {
+      const i = list().findIndex(x => x.v === v);
+      if (i < 0 || v.ended || v.paused) return;
+      index = i;
       active = v;
-      pending = null;
+      starting = null;
       status('正在连播');
     };
     if (!v.paused) playing();
+    on(v, 'play', playing);
     on(v, 'playing', playing);
     on(v, 'pause', () => {
       const t = now();
@@ -139,18 +160,19 @@
     // 以真实播完事件为准，给播放器留时间保存进度。
     on(v, 'ended', () => {
       if (active !== v || !v.ended) return;
-      const old = card(), name = title(), t = now();
+      const old = card(), t = now();
       status('已播完，即将切换');
       later(() => {
-        if (active !== v || old !== card() || name !== title() || !v.ended || input > t || blocked(v)) {
+        if (active !== v || old !== card() || !v.ended || input > t || blocked(v)) {
           if (active === v && v.ended) status('已停止切换，请手动继续');
           return;
         }
         const items = list(), i = items.findIndex(x => x.v === v);
-        if (i < 0) return status('页面已变化，请手动继续');
+        if (i < 0) return scan();
         active = null;
         if (i+1 < items.length) {
-          pending = {old, name, index:i+1, deadline:now()+20000};
+          index = i+1;
+          status('等待下一段视频加载');
           scan();
           return;
         }
@@ -161,29 +183,36 @@
   function scan() {
     watch(document);
     const d = card();
+    if (!d) return;
     watch(d);
+    // 不依赖“下一节”是由谁点击的，也不依赖新旧标题是否相同。
+    if (current !== d) {
+      current = d;
+      index = 0;
+      active = starting = empty = advanced = null;
+      previous = [];
+      left = attempt = 0;
+      status('正在查找视频');
+    }
     const items = list();
-    items.forEach(x => bind(x.v));
-    const p = pending;
-    if (p && now() > p.deadline) {
-      pending = null;
-      return status('等待超时，请检查章节或播放器');
+    if (!items.length) return checkEmpty(d);
+    // 同一个正文里全部播放器被替换时，也视为新的一节。
+    if (!items.some(x => previous.some(y => (x.v && x.v === y.v) || (x.f === y.f && (!x.v || !y.v))))) {
+      index = 0;
+      active = starting = advanced = null;
     }
-    if (p?.index === 0) {
-      if (!d || d === p.old || !title()) return;
-    } else if (p && (d !== p.old || title() !== p.name)) {
-      pending = null;
-      return status('章节已改变，请手动播放');
-    }
-    if (!items.length && !p?.index) return checkEmpty(d);
-    if (empty && !p) status('已找到视频，请点播放');
+    previous = items;
     empty = null;
-    if (!p) return;
-    if (!items[p.index]?.v) return;
-    pending = null;
-    start(items[p.index]);
+    items.forEach(x => bind(x.v));
+    // 用户主动暂停时仍记住这段视频，直到播放器换新或播放结束。
+    if (active && items.some(x => x.v === active)) return;
+    active = null;
+    if (advanced === d) return;
+    const target = items[index];
+    if (!target?.v) return status('等待视频加载');
+    start(target);
   }
-  status('连播已开启，请点播放');
+  status('连播已开启');
   const timer = setInterval(scan, 700);
   scan();
 })();
